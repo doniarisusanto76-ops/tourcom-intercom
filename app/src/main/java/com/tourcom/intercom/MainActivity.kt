@@ -1,19 +1,36 @@
 package com.tourcom.intercom
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
+import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
 import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.zxing.BarcodeFormat
+import com.journeyapps.barcodescanner.BarcodeEncoder
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import com.tourcom.intercom.databinding.ActivityMainBinding
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -29,6 +46,8 @@ class MainActivity : AppCompatActivity() {
 
     private var intercomService: IntercomService? = null
     private var isBound = false
+    private var pendingAutoJoin = false
+    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -41,12 +60,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents
+        if (!raw.isNullOrBlank()) {
+            handleJoinPayload(raw, autoStart = true)
+        }
+    }
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as IntercomService.LocalBinder
             intercomService = binder.getService()
             isBound = true
             observeServiceState()
+            if (pendingAutoJoin) {
+                pendingAutoJoin = false
+                ensurePermissionsAndStart()
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -80,6 +110,20 @@ class MainActivity : AppCompatActivity() {
             intercomService?.toggleMute()
         }
 
+        binding.btnScanQr.setOnClickListener {
+            val options = ScanOptions().apply {
+                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                setPrompt("Arahkan kamera ke QR Grup TourCom")
+                setBeepEnabled(true)
+                setOrientationLocked(true)
+            }
+            qrScanLauncher.launch(options)
+        }
+
+        binding.btnShareGroup.setOnClickListener {
+            showShareGroupDialog()
+        }
+
         binding.seekVox.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 val threshold = progress.coerceAtLeast(100)
@@ -91,6 +135,17 @@ class MainActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
+
+        intent?.data?.let { uri ->
+            handleJoinPayload(uri.toString(), autoStart = true)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        intent?.data?.let { uri ->
+            handleJoinPayload(uri.toString(), autoStart = true)
+        }
     }
 
     override fun onStart() {
@@ -111,6 +166,150 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    private fun showShareGroupDialog() {
+        val dialogView = layoutInflater.inflate(R.layout.dialog_share_group, null)
+        val etSsid = dialogView.findViewById<EditText>(R.id.etWifiSsid)
+        val etPass = dialogView.findViewById<EditText>(R.id.etWifiPass)
+        val btnGen = dialogView.findViewById<Button>(R.id.btnGenerateQr)
+        val ivQr = dialogView.findViewById<ImageView>(R.id.ivQrCode)
+        val tvLink = dialogView.findViewById<TextView>(R.id.tvShareLink)
+        val btnCopy = dialogView.findViewById<Button>(R.id.btnCopyLink)
+        val btnShare = dialogView.findViewById<Button>(R.id.btnShareIntent)
+
+        val prefs = getSharedPreferences("tourcom_prefs", Context.MODE_PRIVATE)
+        etSsid.setText(prefs.getString("last_ssid", ""))
+        etPass.setText(prefs.getString("last_pass", ""))
+
+        fun refreshQrAndLink(): String {
+            val room = binding.etRoomCode.text?.toString()?.trim()?.uppercase().orEmpty().ifEmpty { "TOUR01" }
+            val ssid = etSsid.text.toString().trim()
+            val pass = etPass.text.toString().trim()
+
+            prefs.edit()
+                .putString("last_ssid", ssid)
+                .putString("last_pass", pass)
+                .apply()
+
+            val uriBuilder = Uri.Builder()
+                .scheme("tourcom")
+                .authority("join")
+                .appendQueryParameter("room", room)
+            if (ssid.isNotEmpty()) {
+                uriBuilder.appendQueryParameter("ssid", ssid)
+                if (pass.isNotEmpty()) {
+                    uriBuilder.appendQueryParameter("pass", pass)
+                }
+            }
+            val link = uriBuilder.build().toString()
+            tvLink.text = link
+            try {
+                val bitmap = BarcodeEncoder().encodeBitmap(link, BarcodeFormat.QR_CODE, 600, 600)
+                ivQr.setImageBitmap(bitmap)
+            } catch (_: Exception) {}
+            return link
+        }
+
+        var currentLink = refreshQrAndLink()
+
+        btnGen.setOnClickListener {
+            currentLink = refreshQrAndLink()
+        }
+
+        btnCopy.setOnClickListener {
+            currentLink = refreshQrAndLink()
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("TourCom Group Link", currentLink))
+            Toast.makeText(this, "Link grup disalin!", Toast.LENGTH_SHORT).show()
+        }
+
+        btnShare.setOnClickListener {
+            currentLink = refreshQrAndLink()
+            val room = binding.etRoomCode.text?.toString()?.trim()?.uppercase().orEmpty().ifEmpty { "TOUR01" }
+            val shareText = "Gabung Intercom Touring TourCom!\nKode Grup: $room\nKlik link ini di HP (jika sudah install TourCom):\n$currentLink"
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, shareText)
+            }
+            startActivity(Intent.createChooser(sendIntent, "Bagikan Undangan Grup"))
+        }
+
+        AlertDialog.Builder(this)
+            .setView(dialogView)
+            .setPositiveButton("Tutup", null)
+            .show()
+    }
+
+    private fun handleJoinPayload(raw: String, autoStart: Boolean) {
+        val trimmed = raw.trim()
+        var roomCode = ""
+        var ssid = ""
+        var pass = ""
+
+        if (trimmed.startsWith("tourcom://", ignoreCase = true)) {
+            val uri = Uri.parse(trimmed)
+            roomCode = uri.getQueryParameter("room")?.trim()?.uppercase().orEmpty()
+            ssid = uri.getQueryParameter("ssid")?.trim().orEmpty()
+            pass = uri.getQueryParameter("pass")?.trim().orEmpty()
+        } else {
+            roomCode = trimmed.uppercase().take(12)
+        }
+
+        if (roomCode.isNotEmpty()) {
+            binding.etRoomCode.setText(roomCode)
+            Toast.makeText(this, "Grup ditemukan: $roomCode", Toast.LENGTH_SHORT).show()
+        }
+
+        if (ssid.isNotEmpty()) {
+            connectToWifiIfPossible(ssid, pass)
+        }
+
+        if (autoStart && roomCode.isNotEmpty()) {
+            if (isBound && intercomService != null) {
+                if (intercomService?.uiState?.value?.isRunning == true) {
+                    intercomService?.stopIntercom()
+                }
+                ensurePermissionsAndStart()
+            } else {
+                pendingAutoJoin = true
+            }
+        }
+    }
+
+    private fun connectToWifiIfPossible(ssid: String, pass: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val specBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+                if (pass.isNotEmpty()) {
+                    specBuilder.setWpa2Passphrase(pass)
+                }
+                val request = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .setNetworkSpecifier(specBuilder.build())
+                    .build()
+
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                wifiNetworkCallback?.let {
+                    try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {}
+                }
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        cm.bindProcessToNetwork(network)
+                        runOnUiThread {
+                            Toast.makeText(this@MainActivity, "Tersambung ke Wi-Fi $ssid", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                wifiNetworkCallback = cb
+                cm.requestNetwork(request, cb)
+            } catch (_: Exception) {
+                Toast.makeText(this, "Hubungkan manual ke Wi-Fi: $ssid", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            Toast.makeText(this, "Hubungkan manual ke Wi-Fi: $ssid", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun ensurePermissionsAndStart() {
@@ -196,7 +395,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 binding.tvPeers.text = if (state.peers.isEmpty()) {
-                    "Belum ada rider lain terdeteksi.\nPastikan semua HP di Wi-Fi/Hotspot & Kode Room yang sama."
+                    "Belum ada rider lain terdeteksi.\nPastikan semua HP di Wi-Fi/Hotspot & Kode Grup yang sama."
                 } else {
                     state.peers.joinToString("\n") { peer ->
                         val icon = when {
