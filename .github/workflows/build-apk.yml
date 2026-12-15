@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -27,8 +30,18 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
-      - name: Upload Debug APK
+      - name: Prepare APK file
+        run: cp app/build/outputs/apk/debug/app-debug.apk TourCom-v1.1.0.apk
+
+      - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: TourCom-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: TourCom-v1.1.0.apk
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.0
+          name: TourCom v1.1.0 (QR & Link Grup)
+          files: TourCom-v1.1.0.apk
